@@ -7,12 +7,15 @@
 Both providers pass the same KUnit contracts, and the C selections boot.
 [Pilot evidence](Documentation/rlir/targets/x86_64-smp.md#pilot-evidence).
 
-| Unit | State | Open gate |
+| Item | State | Open gate |
 | --- | --- | --- |
-| `range` | Accepted on target | Maintainer review; subdirectory inventory |
+| P0 inventory | Complete: 754 files, 598,682 lines, one package each | Maintainer agreement on package boundaries |
+| `range` | Accepted on target | Maintainer review |
 | `resource_alignment` | Accepted on target | Maintainer review |
 
-Unmodified-kernel comparison and 0.1 publication remain open.
+Unmodified-kernel comparison and 0.1 publication remain open. The inventory is
+in [Documentation/rlir/inventory.md](Documentation/rlir/inventory.md), with one
+row per baseline path in `inventory.tsv`.
 
 | Decision | Scope |
 | --- | --- |
@@ -264,7 +267,8 @@ Each row below is a planning area; its examples are not an exhaustive file list.
 
 | Phase | First boundary, then expansion | Decision before expanding |
 | --- | --- | --- |
-| P0–P1: 0.1 | Reference environment and `range.c` | Do all five pilot gates pass? |
+| P0: inventory | Every baseline path assigned to a package, shared state given one owner | Done; see `Documentation/rlir/inventory.md` |
+| P1: 0.1 | Reference environment and `range.c` | Do all five pilot gates pass? |
 | P2: Basic services | Local calculations in `resource.c`, parsing in `params.c` and `sysctl.c`, then registration and `notifier.c` | Are invalid input, partial writes, unregister, and concurrent readers specified? |
 | P3: Asynchronous work | `task_work.c` and `irq_work.c` transitions, then kthreads, async work, workqueues, and padata | Can each queued item be traced through execution, cancellation, requeue, drain, and CPU offline without duplicate use or premature free? |
 | P4: Task lifetime | PID allocation and pre-publication cleanup, then fork, exit, wait, signals, ptrace, credentials, groups, namespaces, and compat paths | Is each reference transfer, publication point, and failure path accounted for? |

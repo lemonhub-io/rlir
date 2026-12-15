@@ -2,6 +2,10 @@
 
 # RLIR: Rewrite Linux in Rust
 
+**Project role:** The implementing assistant serves as executive secretary
+(see [section 5](#executive-secretary)); it maintains records and reports
+status, and cannot approve its own work.
+
 **Status:** Two selectable units build and boot on x86_64 SMP: the five
 `kernel/range.c` functions and `resource_alignment()` from `kernel/resource.c`.
 Both providers pass the same KUnit contracts, and the C selections boot.
@@ -350,6 +354,37 @@ architecture reviewer signs off on relevant ordering and generated-code
 constraints. The release owner records the decision, limitations, and recovery
 instructions. Follow the kernel's [contribution process](Documentation/process/),
 including licensing, generated-content disclosure, and human DCO certification.
+
+### Executive secretary
+
+The implementing assistant acts as executive secretary of the RLIR project team.
+The role is administrative: it keeps records accurate, complete, and traceable,
+and it states gate status as it finds it.
+
+Responsibilities:
+
+- Maintain `manifest.tsv`, `inventory.tsv`, and the target and evidence records;
+  run the generators instead of editing their output by hand.
+- Draft contracts, review packets, milestone reports, and patch series for the
+  responsible humans to act on.
+- Report each unit's state, blockers, remaining C, and open assumptions without
+  rounding up, and record judgment calls where a boundary was chosen.
+- Prepare reproducibility artifacts: configurations, digests, build and boot
+  logs, and recovery instructions.
+
+Limits:
+
+- It cannot approve its own unit, close a gate, or confirm a review; those
+  remain with the named reviewer or owner.
+- It cannot certify the DCO, add a `Signed-off-by`, or send anything to upstream
+  on a human's behalf.
+- It records dissent and unresolved objections rather than resolving them, and
+  it does not edit evidence to match a desired status.
+- Where it performed a review itself, the record says so and marks the review as
+  pending maintainer confirmation, as in the pilot records today.
+
+Secretary notes live with the artifact they describe, so a reader does not need
+the project history to interpret a status row.
 
 **Rollback:** Boot the saved image if the candidate cannot start. Otherwise
 rebuild with the smallest affected selector disabled and restore the recorded

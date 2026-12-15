@@ -1,0 +1,1185 @@
+diff --git a/Documentation/rlir/manifest.tsv b/Documentation/rlir/manifest.tsv
+new file mode 100644
+index 000000000..31b8ac4b2
+--- /dev/null
++++ b/Documentation/rlir/manifest.tsv
+@@ -0,0 +1,3 @@
++unit_id	parent_id	target_id	baseline_paths	symbols	config_guard	owner	dependencies	state_owner	rust_paths	contract	unsafe_assumptions	evidence	remaining_c	status	blocker	rollback_ref
++range	-	x86_64-smp	kernel/range.c	add_range,add_range_with_merge,subtract_range,clean_sort_range,sort_range	CONFIG_RLIR_RANGE	RLIR pilot	linux/range.h,kernel sort,printk	calling subsystem	kernel/range_rs.rs	rlir/range.md	rlir/range.md#preconditions-and-safety	targets/x86_64-smp.md#pilot-evidence	none on target	Accepted	Maintainer confirmation of the safety review and subdirectory audit	0c2bc7e77f8a46125d6da37a048612fe7dd4be24
++resource_alignment	-	x86_64-smp	kernel/resource.c	resource_alignment	CONFIG_RLIR_RESOURCE_ALIGNMENT	RLIR pilot	ioport.h,resource_size	drivers/pci/setup-res.c	pci setup	kernel/resource_rs.rs	rlir/resource-alignment.md	rlir/resource-alignment.md#preconditions-and-safety	targets/x86_64-smp.md#pilot-evidence	all other resource.c logic	Accepted	Maintainer confirmation of the safety review	0c2bc7e77f8a46125d6da37a048612fe7dd4be24
+diff --git a/Documentation/rlir/range.md b/Documentation/rlir/range.md
+new file mode 100644
+index 000000000..0b31cb980
+--- /dev/null
++++ b/Documentation/rlir/range.md
+@@ -0,0 +1,91 @@
++<!-- SPDX-License-Identifier: GPL-2.0-only -->
++
++# Range unit: review record
++
++The baseline is `0c2bc7e77f8a46125d6da37a048612fe7dd4be24`. Its `kernel/`
++file list contains 754 paths. Recreate it with `git ls-tree -r --name-only
++0c2bc7e77f8a46125d6da37a048612fe7dd4be24 -- kernel/`. The SHA-256 of the
++newline-terminated output is
++`3251d37e65a3b69dffe8cdfd0a8b61665397870ffb8b9f9428f4b7fe8f4ae7ac`.
++Only `kernel/range.c` is assigned to this unit. Other paths remain unclassified.
++
++## Memory contract
++
++The declarations in `include/linux/range.h` are authoritative. The Rust object
++uses the bindgen layout of `struct range` and the C ABI; it takes no ownership
++of storage. The caller supplies nonnegative counts, a prefix no longer than
++capacity, and exclusive access to the affected array for the call. A nonempty
++access requires a non-null, aligned pointer into a single live allocation large
++enough for the indicated slots. No pointer or callback is retained. Zero-sized
++operations do not construct slices. No in-tree caller needs a null array.
++
++| Operation | Required initialized extent | May write |
++| --- | --- | --- |
++| Append | None | Next slot only, if valid and not full |
++| Merge | Both fields of every prefix slot | Prefix and at most one new slot |
++| Subtract and compact | Both fields of every slot, including holes | Entire capacity |
++| Sort | Both fields of every prefix slot | Prefix only |
++
++The full-array slice requires initialized `start` even in an empty slot. The C
++algorithm can skip that field. This restriction is justified by the callers
++below, not by `end == 0` alone. Revisit it before enabling a caller that only
++initializes the sentinel. `sort()` is synchronous; its callback reads aligned
++`u64` starts and imposes no tie-breaker. None of these operations allocates,
++sleeps, or requires a running scheduler.
++
++## Baseline callers
++
++| Source | Storage, bounds, and ownership |
++| --- | --- |
++| `arch/x86/mm/init.c` | `pfn_mapped` is a zero-initialized array of `E820_MAX_ENTRIES` slots. Early mapping code carries the returned prefix length through merge and compaction. |
++| `arch/x86/kernel/cpu/mtrr/cleanup.c` | Boot-time MTRR cleanup clears the `RANGE_NUM` arrays `range` and `range_new` before use. `x86_get_mtrr_mem_range()` updates the prefix by merge, subtracts across capacity, then compacts. Seed entries set both endpoints. |
++| `arch/x86/pci/amd_bus.c` | The local `RANGE_NUM` array is cleared before each I/O or memory pass. Append seeds slot zero and subtraction uses the full local array. |
++| `arch/arm/mm/pmsa-v8.c` | Static `__initdata` arrays `mem` and `io` start zeroed. Capacity comes from `ARRAY_SIZE`. This architecture retains C. |
++
++The baseline has no direct in-tree caller of `sort_range` outside its definition.
++The KUnit caller supplies its own stack storage and explicitly exercises prefix
++sorting. It first appends into unwritten storage; every subsequent full-capacity
++operation uses slots initialized by the test or a preceding operation.
++
++## Behavioral review
++
++- Invalid endpoints are a no-op. Adjacent endpoints merge. The overlapping
++  left shift must recheck the shifted entry without restarting the scan.
++- Subtraction searches from slot zero for each split. Failure to find space
++  emits the original error and discards the right fragment. This intentional
++  diagnostic is not a kernel warning.
++- Compaction draws from the back and clears moved-from slots. The remaining
++  prefix is sorted by unsigned start, not by end or by subtraction of keys.
++- Interval notation here applies only to these routines. Do not change the
++  inclusive length or overlap helpers in the header.
++
++The shared test is `kernel/tests/range_kunit.c`. Its explicit expected fields
++are independent of either provider. It does not establish absence of invalid
++reads, exercise every boot caller, or cover all endpoint and aliasing cases.
++
++## Implementation review
++
++Performed by the implementing assistant against `kernel/range_rs.rs`; a
++maintainer still has to confirm it.
++
++- **Bounds.** Every index is inside the slice created for the operation, and
++  merging only shortens a prefix whose slice keeps its original length, so the
++  slot cleared after each merge is the same stale slot the C loop clears.
++  `copy_within(i + 1..count, i)` requires `i < count`, which the loop condition
++  provides.
++- **Panics.** Compaction and merge use checked indexing and slicing. Those
++  checks compile to `panic_bounds_check` and `slice_index_fail` calls that are
++  unreachable while the caller contract holds. A caller that violates the
++  contract panics rather than corrupting memory; that choice is deliberate and
++  should be revisited if an unvalidated caller appears.
++- **Order.** Subtraction keeps the C evaluation order, including the failure
++  path that logs, discards the right fragment, and still truncates the left
++  fragment. Merge rechecks the shifted entry without revisiting earlier ones.
++- **Arithmetic.** Counts are bounded by the `c_int` capacity and never
++  subtracted below zero; endpoint values are only compared and stored, so no
++  wrapping semantics are needed. `sort()` receives a prefix length of at least
++  two, and `size_of::<Range>()` is the C element size by layout.
++- **Comparison builds.** The two selected configurations differ only in
++  `CONFIG_RLIR_RANGE`, confirmed with `diff -u` of the resolved `.config`
++  files. Both providers booted and passed the same case, including the
++  capacity diagnostic.
+diff --git a/Documentation/rlir/resource-alignment.md b/Documentation/rlir/resource-alignment.md
+new file mode 100644
+index 000000000..798255b43
+--- /dev/null
++++ b/Documentation/rlir/resource-alignment.md
+@@ -0,0 +1,57 @@
++<!-- SPDX-License-Identifier: GPL-2.0-only -->
++
++# Resource alignment unit: review record
++
++Baseline `0c2bc7e77f8a46125d6da37a048612fe7dd4be24`. The unit replaces exactly
++one function: `resource_alignment()` in `kernel/resource.c`. Its declaration,
++`resource_size()`, and the flag definitions stay in `include/linux/ioport.h`.
++Every other function in `kernel/resource.c`, including the static
++`resource_clip()`, remains C and is a separate unit.
++
++## Contract
++
++`resource_alignment()` classifies the descriptor by the two alignment flags and
++returns a value without writing the descriptor, taking a lock, or allocating.
++
++| `flags & (SIZEALIGN | STARTALIGN)` | Result |
++| --- | --- |
++| `SIZEALIGN` | `end - start + 1`, with the header's unsigned wrap |
++| `STARTALIGN` | `start` |
++| both or neither | `0` |
++
++Other flag bits are ignored, so an unaligned start still yields the exact
++inclusive size. The function does not validate that `start <= end`; the header's
++`resource_size()` deliberately computes without a check, and the port keeps
++that arithmetic (`wrapping_sub` then `wrapping_add`) rather than reporting an
++error or panicking.
++
++## Preconditions and safety
++
++The descriptor must be non-null, aligned, initialized, and readable for the
++call. Only shared reads occur, so callers do not need exclusive access, but the
++pointer must not be NULL. The Rust port borrows the descriptor only for the
++call and retains nothing. The result is a plain integer; no lifetime or
++ordering constraint is introduced. Early-boot eligibility follows from the
++implementation: one branch chain and two reads.
++
++## Callers
++
++`resource_alignment()` has no direct in-tree caller inside `kernel/`. The
++production path is `drivers/pci/setup-res.c`:
++
++- `pci_resource_alignment()` calls it for ordinary BARs after handling SR-IOV
++  and CardBus special cases.
++- `pci_reassign_resource()` uses that alignment when calling
++  `allocate_resource()`.
++
++PCI resource assignment runs after the allocator exists, but the unit itself
++still makes no allocator or scheduler assumption. The shared KUnit case calls
++the public declaration directly, which is also the only caller on the pilot
++image unless PCI reassignment happens.
++
++## Evidence
++
++`kernel/tests/resource_alignment_kunit.c` runs on either provider and pins the
++classification, the unaligned-start size, the `end = ~0ULL` wrap to zero, and
++the `start > end` result. It does not prove that no invalid read occurs; that
++rests on the precondition above and on the single-caller review.
+diff --git a/Documentation/rlir/targets/x86_64-smp.config b/Documentation/rlir/targets/x86_64-smp.config
+new file mode 100644
+index 000000000..c374b9da7
+--- /dev/null
++++ b/Documentation/rlir/targets/x86_64-smp.config
+@@ -0,0 +1,25 @@
++# SPDX-License-Identifier: GPL-2.0-only
++CONFIG_64BIT=y
++CONFIG_SMP=y
++CONFIG_NR_CPUS=2
++CONFIG_ACPI=y
++CONFIG_PRINTK=y
++CONFIG_TTY=y
++CONFIG_SERIAL_8250=y
++CONFIG_SERIAL_8250_CONSOLE=y
++CONFIG_BLK_DEV_INITRD=y
++CONFIG_BINFMT_ELF=y
++CONFIG_BINFMT_SCRIPT=y
++CONFIG_FUTEX=y
++CONFIG_SYSFS=y
++CONFIG_PROC_FS=y
++CONFIG_MULTIUSER=y
++CONFIG_SHMEM=y
++CONFIG_TMPFS=y
++CONFIG_KUNIT=y
++CONFIG_RUST=y
++CONFIG_RLIR=y
++CONFIG_RLIR_RANGE=y
++CONFIG_RLIR_RANGE_KUNIT_TEST=y
++CONFIG_RLIR_RESOURCE_ALIGNMENT=y
++CONFIG_RLIR_RESOURCE_ALIGNMENT_KUNIT_TEST=y
+diff --git a/Documentation/rlir/targets/x86_64-smp.md b/Documentation/rlir/targets/x86_64-smp.md
+new file mode 100644
+index 000000000..b30cf3910
+--- /dev/null
++++ b/Documentation/rlir/targets/x86_64-smp.md
+@@ -0,0 +1,85 @@
++<!-- SPDX-License-Identifier: GPL-2.0-only -->
++
++# x86_64 SMP pilot
++
++Run from the repository root on a provisioned Linux builder. Use GCC, GNU
++binutils, the [kernel Rust prerequisites](../../rust/quick-start.rst), QEMU
++with the `pc-i440fx-8.2` machine, and a statically linked x86_64 BusyBox with
++`sh`, `mount`, and `reboot`. The commands below select **one** provider.
++Keep independent output directories for distinct sources and configurations.
++
++## Build
++
++```sh
++export ARCH=x86_64
++out=$PWD/.tmp_rlir/rust
++make O="$out" rustavailable
++make O="$out" tinyconfig
++scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" \
++    Documentation/rlir/targets/x86_64-smp.config
++# For the C comparison only, use a fresh out directory and uncomment:
++# scripts/config --file "$out/.config" --disable RLIR_RANGE
++make O="$out" olddefconfig
++grep -E 'CONFIG_(RUST|SMP|RLIR|RLIR_RANGE|RLIR_RANGE_KUNIT_TEST)(=| is not set)' "$out/.config"
++make -j2 O="$out" bzImage
++```
++
++Require all five options to be `y` for the Rust image. For the C comparison,
++only `RLIR_RANGE` should be unset. Compare the resolved configs, not just the
++fragments. For the unmodified baseline, use the pinned source revision and the
++same fragment without the three `CONFIG_RLIR*` lines. Keep the boot harness
++outside that clean source tree. The reference has no pilot KUnit case.
++
++## Attribute and boot the image
++
++```sh
++ar t "$out/kernel/built-in.a" | grep -E '(^|/)range(_rs)?\.o$'
++nm -g --defined-only "$out/vmlinux" | grep -E ' T (add_range(_with_merge)?|subtract_range|clean_sort_range|sort_range)$'
++BUSYBOX=/usr/bin/busybox tools/testing/rlir/boot.sh "$out"
++```
++
++Require exactly `range_rs.o` or `range.o`, respectively, and one definition of
++each of the five symbols. The runner uses the kernel's `gen_init_cpio` and
++normalizes the two input timestamps. Retain `out/rlir/initramfs.cpio` and
++compare its digest across boots. The runner records the image, `.config`, and
++initramfs hashes, QEMU version, and serial log under `out/rlir/`.
++
++The guest has two `qemu64` CPUs, 512 MiB RAM, TCG, no NIC, and a serial console.
++The command line is
++`console=ttyS0,115200 rdinit=/init panic=-1 kunit.filter_glob=rlir-*`.
++`/init` checks the sysfs online mask for `0-1`, prints `RLIR_BOOT_OK`, and
++requests a reset. QEMU exits on reset with `-no-reboot`, so the tiny guest needs
++no ACPI poweroff support. The runner times out after 90 seconds. On test images
++it also requires the capacity diagnostic plus each enabled `rlir-*` case and
++suite. Review new diagnostics against the reference log before acceptance.
++
++## Pilot evidence
++
++Local candidate based on `0c2bc7e77f8a46125d6da37a048612fe7dd4be24` with the
++uncommitted changes. GCC 13.3.0, rustc 1.98.1, bindgen 0.72.1, libclang 18,
++QEMU 8.2.2. Build directories: `.tmp_rlir/build/`, plus archived copies in
++`.tmp_rlir/evidence/`.
++
++The two configurations compared below differ only in the listed selector, as
++confirmed with `diff -u` on the resolved `.config` files.
++
++| Provider | Provider objects | Boot and tests | Image digest |
++| --- | --- | --- | --- |
++| Rust range, Rust alignment | `range_rs.o`, `resource_rs.o` | Both suites pass | `c940ee62...46f6` |
++| Rust range, C alignment | `range_rs.o`, `resource_alignment()` in `resource.o` | Both suites pass | `4cc279c6...8dc` |
++| C range | `range.o` | Range suite passes | `1d0ab8cf...5f11` |
++
++- Each configuration defined the five range symbols and `resource_alignment()`
++  exactly once in `vmlinux`, from the selected provider. The third image
++  predates the alignment test, so it exercised only the range contract.
++- Both serial logs contain the expected capacity diagnostic and
++  `RLIR_BOOT_OK`, and both guests reset cleanly. The initramfs digest
++  (`00260d1b...8f49`) is identical across boots.
++- Archived artifacts: `rust.bzImage`, `rust.config`, `rust-serial.log`,
++  `c.bzImage`, `c.config`, and `c-serial.log` in `.tmp_rlir/evidence/`.
++
++Neither configuration was compared against an unmodified reference kernel, and
++the safety review is by the implementing assistant. These results cover the
++pilots, not full C/Rust equivalence.
++
++## Recovery
+diff --git a/RLIR.md b/RLIR.md
+new file mode 100644
+index 000000000..11f81766b
+--- /dev/null
++++ b/RLIR.md
+@@ -0,0 +1,360 @@
++<!-- SPDX-License-Identifier: GPL-2.0-only -->
++
++# RLIR: Rewrite Linux in Rust
++
++**Status:** Two selectable units build and boot on x86_64 SMP: the five
++`kernel/range.c` functions and `resource_alignment()` from `kernel/resource.c`.
++Both providers pass the same KUnit contracts, and the C selections boot.
++[Pilot evidence](Documentation/rlir/targets/x86_64-smp.md#pilot-evidence).
++
++| Unit | State | Open gate |
++| --- | --- | --- |
++| `range` | Accepted on target | Maintainer review; subdirectory inventory |
++| `resource_alignment` | Accepted on target | Maintainer review |
++
++Unmodified-kernel comparison and 0.1 publication remain open.
++
++| Decision | Scope |
++| --- | --- |
++| Reference | Linux 7.4-rc7 at `0c2bc7e77f8a46125d6da37a048612fe7dd4be24` |
++| Long-term objective | Replace the implementation logic under the top-level `kernel/` directory, including its subdirectories |
++| First target | x86_64 SMP under QEMU, two virtual CPUs, fixed initramfs, serial console |
++| First release | RLIR 0.1: replace all five public functions in `kernel/range.c` in a bootable kernel with a build-time C fallback |
++| Second unit | `resource_alignment()` in `kernel/resource.c`, the first pure calculation outside the pilot file |
++| First decision | Can we change the implementation language without changing callers, observable behavior, or the ability to recover? |
++
++The two pilots are in implementation. Later milestones describe
++technical dependencies, not commitments to ship entire subsystems on a schedule.
++If the pilot fails, document the blocker before expanding the scope.
++
++## 1. What counts as a rewrite
++
++Migrate one **unit** at a time. A unit is a set of behaviors that can be
++specified, selected at build time, reviewed, and reverted together. It may span
++several files. Give each mutable state transition one owner, even when several
++units share the underlying object.
++
++Preserve the reference kernel's userspace ABI and the interfaces used by in-tree
++callers on the declared configurations. This does not promise a stable internal
++ABI across kernel versions or compatibility with out-of-tree binary modules.
++
++| Claim | Evidence required |
++| --- | --- |
++| Unit accepted on a target | Rust provides the production behavior, the corresponding C algorithm is absent from the selected link, and the unit's acceptance criteria pass on that target. |
++| Target release complete | Every in-scope behavior enabled by the published target configurations is accepted. The kernels build and boot from the recorded inputs. Publish disabled features and known limitations. |
++| Directory rewrite complete | Every baseline implementation, including conditional branches, private header logic, and tests, is accounted for. No C algorithm, unresolved configuration gap, or unregistered exception remains. |
++
++A target release may retain C fallbacks for other configurations. It cannot be
++called a directory rewrite. Moving an algorithm outside `kernel/`, disabling a
++feature, or wrapping a C implementation in Rust does not count as migration.
++
++### Scope and inventory
++
++- **Include** production, debug, and test logic in `kernel/`, including inline
++  functions and behavioral macros in private headers. This includes `bpf/`,
++  `dma/`, `power/`, and other conditionally built subdirectories.
++- **Retain where necessary** Kconfig, Kbuild, scripts, declarations, shared
++  layouts, linker registrations, and minimal ABI adapters. Record why each
++  adapter is needed and what it does. Policy, permission checks, state changes,
++  and reclamation algorithms belong in the implementation, not in adapters.
++- **Track separately** integration changes in `rust/`, `include/`, `init/`,
++  `arch/`, `scripts/`, and `tools/testing/`. The implementations of other
++  top-level subsystems and the existing `rust/kernel/` library are outside scope.
++
++The original `tokei kernel/` estimate was 383,497 lines of C and headers across
++514 C files and 156 headers. This is a size estimate, not a translation quota.
++Use the reference Git tree for the file inventory, Kbuild and linker output for
++what a target actually contains, and a reviewed behavior inventory for progress.
++None of these lists can substitute for the other two.
++
++## 2. RLIR 0.1 execution plan
++
++Start with [`kernel/range.c`](kernel/range.c). It is built unconditionally,
++modifies caller-owned arrays, calls the kernel sorter, and reports a partial
++failure. It exercises a real C boundary without requiring a new allocator,
++scheduler, or locking primitive.
++
++### Step 1: Freeze the reference environment
++
++The release owner records the following in `Documentation/rlir/targets/x86_64-smp.md`:
++
++1. Reference commit, toolchain versions, Rust availability check, configuration
++   inputs, resolved `.config`, and exact build commands. Follow the kernel's
++   [Rust quick start](Documentation/rust/quick-start.rst). Use separate `O=`
++   directories for the reference and candidate; never reuse generated objects.
++2. QEMU version, machine and CPU models, accelerator, memory size, `-smp 2`,
++   kernel command line, serial capture command, and boot timeout. Pin the
++   initramfs by digest and retain its build recipe or a retrievable artifact.
++3. A success condition: `/init` verifies that both CPUs are online, prints
++   `RLIR_BOOT_OK` on the serial console, and shuts down. A timeout, panic,
++   missing marker, or failed CPU check is a failure. Record any pre-existing
++   warnings so that new diagnostics can be distinguished from baseline noise.
++
++Build and boot the reference with Rust infrastructure enabled if supported.
++Save the known-good image, configuration, and serial log. If this cannot be done,
++resolve the environment issue before attributing failures to the port.
++
++Capture the baseline file list with `git ls-tree -r --name-only <reference> -- kernel/`.
++Open a detailed manifest entry for `range` only. Leave other files explicitly
++unclassified until their work packages are planned. A complete subsystem audit
++is not a prerequisite for testing the migration method.
++
++### Step 2: Specify the C contract before writing Rust
++
++Start with [`include/linux/range.h`](include/linux/range.h) and all in-tree
++callers, including architecture-specific early boot code. Record the source of
++`az` (capacity) and `nr_range` (prefix length), the initialized fields, writable
++extent, possible aliases, and whether a null pointer can accompany a zero count.
++Distinguish caller guarantees from behavior that depends on undefined C operations.
++If a necessary precondition cannot be established, block that interface rather
++than silently strengthening its contract.
++
++For the examples below, `[a,b)` describes the endpoint behavior of the mutation
++routines. Do not generalize this notation to every user of `struct range`:
++`range_len()` in the public header computes `end - start + 1`. Leave the header
++helpers unchanged.
++
++| Function | Required behavior | Example that distinguishes an incorrect port |
++| --- | --- | --- |
++| `add_range` | Return the original count without writing if `start >= end` or the prefix is full. Otherwise write only the next slot and increment the count. | With one occupied slot and capacity two, append into an unwritten tail without reading it. A subsequent append must leave both slots unchanged. |
++| `add_range_with_merge` | Reject `start >= end`. Skip slots with `end == 0`. Merge overlaps and touching endpoints in scan order. Shift the suffix down, zero the vacated slot, recheck the shifted element, then append the result. | A full prefix `[1,3), [5,7)` plus `[3,5)` becomes `[1,7), (0,0)` with count one. Checking capacity before merging would fail. |
++| `subtract_range` | Ignore `start >= end`. Scan the entire capacity. Delete, trim, or split occupied slots. Put the right fragment in the first free slot. If none exists, log the error and still truncate the left fragment. | With capacity one, `[10,30)` minus `[15,20)` leaves `[10,15)` and emits `subtract_range: run out of slot in ranges` when logging is enabled. |
++| `clean_sort_range` | Fill holes from the last occupied slots, clear moved-from slots, count the occupied prefix, sort it by start, and return its length. | `(0,0), [8,9), [2,4)` becomes `[2,4), [8,9), (0,0)` with count two. |
++| `sort_range` | Sort only the specified prefix by unsigned start. Do not promise stable ordering for equal starts. | Sort the first two of `[8,9), [2,4), [1,2)`. The third slot must remain unchanged. |
++
++The unit owner first records the capacity-one subtraction result on C. It is
++the pilot's regression case because an apparently reasonable rollback would
++change observable behavior. Keep the expected result independent of the Rust
++implementation. Use a built-in, test-only C KUnit caller for both selections so
++that the test exercises the public declarations without exporting new symbols.
++Capture the diagnostic from the kernel log separately from the array assertion.
++
++Add focused assertions as each function lands. Compare counts, defined fields,
++required zeroing, untouched initialized slots, and specified diagnostics. Never
++compare padding or uninitialized storage. A passing output check cannot prove
++that the implementation avoided reading an uninitialized slot; review the
++accesses against the caller inventory.
++
++### Step 3: Introduce a reversible build boundary
++
++Use native Kbuild and Kconfig, `no_std`, and the kernel's Rust crates, bindings,
++and helpers. Do not introduce a standalone Cargo runtime, a module entry point,
++or a second representation of kernel objects.
++
++- Add a default-off `CONFIG_RLIR` dependent on `CONFIG_RUST` and a default-off
++  `CONFIG_RLIR_RANGE` dependent on `CONFIG_RLIR`.
++- In [`kernel/Makefile`](kernel/Makefile), select exactly one of `range.o` and
++  `range_rs.o` at the existing position between `async.o` and `smpboot.o`.
++  Do not change callers or add runtime dispatch. Keep the original C path
++  usable when Rust is disabled.
++- Use `kernel/range_rs.rs` for the built-in replacement. Preserve the five C
++  names, calling conventions, widths, visibility, and configuration conditions.
++  Reuse the kernel `sort` implementation and match its comparator ABI. Keep the
++  original function name in the subtraction diagnostic.
++
++Land the selectable Rust object only when it provides all five functions.
++During development, implement append and merge first, subtraction second, and
++compaction and sorting last. Keep the C selection buildable at every step.
++
++### Step 4: Review the unsafe boundary
++
++Do not turn `az` into a slice of initialized `struct range` values by default.
++`add_range` needs writable storage for the new slot, not initialized spare
++capacity. Use raw writes or an uninitialized-storage abstraction. For merge,
++account for overlapping moves. For subtraction and compaction, justify reading
++`end` across the capacity and `start` wherever the algorithm consumes it.
++For sorting, establish that the prefix passed to the comparator is valid.
++
++Check signed counts before converting them to Rust sizes under the documented
++caller contract. Handle zero-length cases without constructing invalid Rust
++references. Document alignment, lifetime, exclusivity, and who guarantees each
++condition. Preserve early-boot usability: no new heap allocation, sleep point,
++panic on valid input, or unwinding across the C boundary.
++
++### Step 5: Accept or reject the pilot
++
++Use two builds of the **same candidate revision** with the same test code and
++Rust infrastructure. Change only `CONFIG_RLIR_RANGE`; record and explain any
++additional differences in the resolved configurations. The unmodified reference
++from step 1 anchors the comparison if the shared integration changes behavior.
++
++| Gate | Evidence to retain | Reject if |
++| --- | --- | --- |
++| Selection | Kbuild object membership, link map or equivalent provenance, and final symbol table | Any of the five functions is missing, duplicated, or supplied by the wrong implementation. A symbol name alone does not identify its provider. |
++| Behavior | Shared KUnit results and the expected capacity diagnostic, tied to each selection | A required result differs, an assertion was skipped, or the diagnostic is missing on a logging-enabled target. |
++| Safety | Caller inventory and reviewed unsafe preconditions | An access, callback, or execution-context assumption remains unjustified. |
++| Boot | Serial transcript for the selected Rust image | The boot condition fails or a new warning remains unexplained. |
++| Recovery | Bootable C selection, saved image digest, configuration, and rebuild command | Disabling the selector does not restore the C provider and a working boot. |
++
++Reuse the C comparison build as the recovery image. Do not run a third build
++merely to demonstrate rollback. A boot marker proves that userspace ran; it does
++not prove that any particular range function executed.
++
++Publish 0.1 only when all gates pass. Otherwise retain the last known-good image,
++record the failed gate and its owner, and keep the selector off. The release
++report must distinguish tested behavior, reviewed assumptions, and open coverage
++gaps. It must not claim equivalence on untested configurations.
++
++## 3. Rules for subsequent units
++
++### Interfaces and ownership
++
++Keep one authoritative instance of shared objects such as `task_struct` and
++run queues. Distinguish borrowed access, owned references, lock-protected access,
++and temporary RCU visibility. Change a private layout only after all creation,
++access, and destruction paths are controlled. Document when addresses held by
++lists, callbacks, or hardware must remain pinned and when that constraint ends.
++
++Prefer existing Rust abstractions. Use narrow helpers for macros, bitfields,
++static inlines, and configuration-dependent layouts that bindings cannot express.
++Verify symbol exports, namespaces, versions, and section placement where relevant.
++For syscalls, include compat wrappers, user-memory access, partial success,
++interruption, and restart semantics in the contract.
++
++### Safety and concurrency
++
++For every unsafe operation, identify the precondition, its guarantor, and the
++event that invalidates it. Keep an interface unsafe if safe callers could violate
++its assumptions. Review the following where applicable:
++
++- **Context:** sleeping, allocation flags, interrupt and preemption state, CPU
++  migration, lock order, and PREEMPT_RT differences. Guards must not cross task
++  or CPU boundaries that invalidate their guarantees.
++- **Ordering:** identify publication, observation, removal, and reclamation
++  events. Keep existing kernel primitives until their replacements have a
++  justified memory-ordering contract. Neither plain reads nor `volatile` alone
++  establish equivalence to `READ_ONCE`.
++- **Lifetime:** distinguish removal from lookup, last reference, reader exit,
++  callback completion, and free. A borrow protected only by RCU cannot escape
++  the read-side critical section.
++- **Failure:** specify partial commits, cleanup order, error codes, destructor
++  context, overflow, shifts, truncation, and time wraparound. Expected resource
++  exhaustion must not panic.
++- **Generated code:** check early boot, NMI, crash, and scheduler paths for
++  unavailable services, recursive logging, instrumentation, and stack growth.
++  Preserve `noinstr`, init/exit sections, per-CPU storage, exception tables,
++  static keys, and linker-collected entries where required.
++
++### Evidence proportional to risk
++
++Before running a check, name the failure it can detect. Use the smallest relevant
++scenario and reuse existing evidence when its inputs and assumptions still hold.
++The following are alternatives selected by risk, not a mandatory test suite.
++
++| Risk | Evidence and decision rule |
++| --- | --- |
++| Userspace regression | A relevant `tools/testing/selftests/` case must preserve return values, signals, visible state, and cleanup on failure. |
++| Ownership or locking error | Pair a state-transition review with a targeted lockdep, KASAN, KCSAN, or torture scenario. State what the tool cannot observe. A clean run is not a safety proof. |
++| Incorrect memory ordering | Map the actual operations to a [Linux Kernel Memory Model](tools/memory-model/) argument and identify forbidden outcomes. Separately justify Rust aliasing, data-race, and compiler assumptions. |
++| Entry or hot-path code generation | Inspect the relevant sections, disassembly, stack usage, or objtool findings for a specific prohibited call or transformation. |
++| Suspected performance regression | Agree on a workload, metric, environment, and tolerance before an authorized comparison. Make no performance claim without data. |
++
++The release owner decides when a wider matrix is warranted. Use a suitably
++provisioned environment for expensive builds and prolonged concurrency tests.
++Consider arm64 next for architecture and ordering differences. Track 32-bit,
++endianness, UP, preemption, and RT variants separately. Mark untested targets
++**unknown** and unsupported toolchain or architecture combinations **blocked**.
++
++## 4. Dependency-driven roadmap
++
++Use Rust callers of existing synchronization primitives before replacing the
++primitives themselves. In a dependency cycle, leave one provider in C and cut
++at an interface with explicit state ownership. Do not switch both sides at once.
++Each row below is a planning area; its examples are not an exhaustive file list.
++
++| Phase | First boundary, then expansion | Decision before expanding |
++| --- | --- | --- |
++| P0–P1: 0.1 | Reference environment and `range.c` | Do all five pilot gates pass? |
++| P2: Basic services | Local calculations in `resource.c`, parsing in `params.c` and `sysctl.c`, then registration and `notifier.c` | Are invalid input, partial writes, unregister, and concurrent readers specified? |
++| P3: Asynchronous work | `task_work.c` and `irq_work.c` transitions, then kthreads, async work, workqueues, and padata | Can each queued item be traced through execution, cancellation, requeue, drain, and CPU offline without duplicate use or premature free? |
++| P4: Task lifetime | PID allocation and pre-publication cleanup, then fork, exit, wait, signals, ptrace, credentials, groups, namespaces, and compat paths | Is each reference transfer, publication point, and failure path accounted for? |
++| P5: Time and interrupts | Time conversion, clocks and timers, then IRQ, softirq, SMP, CPU hotplug, and stop-machine paths | Are wraparound, in-flight callbacks, IPI completion, and hotplug ordering preserved? |
++| P6: Scheduling and waits | Statistics and policy, then run queues, wakeups, balancing, switching, futexes, rseq, and freezing | With existing locks and RCU, do tasks retain unique ownership and make progress without lost wakeups? |
++| P7: Synchronization | Locking helpers and slow paths, then individual primitives, RCU callbacks, grace periods, and reader coordination | Does each primitive have an ordering argument and a dependency review covering scheduling, IRQs, preemption, and reclamation? |
++| P8: Special execution paths | Entry, context tracking, unwinding, exception tables, panic, low-level printk, and instrumentation | Are section, register, stack, recursion, and instrumentation constraints satisfied for the target? |
++| P9: Reconciliation | Reconcile the inventory, parallel work, private headers, tests, adapters, and remaining C providers | Which completion claim in section 1 does the evidence support? |
++
++Three transitions require additional design work before implementation:
++
++1. **Task publication.** Draw the lifecycle from allocation through first run,
++   exit, wait, and final release. Mark transfers of PID, credential, namespace,
++   file-table, address-space, and cgroup references. A published task cannot be
++   destroyed as if initialization had failed before publication.
++2. **Scheduling.** Compare pure policy decisions on snapshots only. Never run
++   two state-changing selectors on a live run queue. Specify ownership during
++   migration between CPUs, preserve the architecture switch interface, and
++   assess progress and policy invariants rather than identical execution traces.
++3. **Locks and RCU.** Derive requirements from actual callers. Document
++   linearization points where applicable, forbidden outcomes, preemption points,
++   and wakeup dependencies. Check for indirect recursion through allocation,
++   tracing, or logging. Retain the existing provider if the argument is incomplete.
++
++### Parallel work packages
++
++After 0.1, teams may specify these contracts independently. Switch providers only
++when the required interfaces are stable. Assign unlisted files during inventory
++review rather than treating omission from the roadmap as an exclusion.
++
++| Package | Scope and acceptance focus |
++| --- | --- |
++| Resource control and isolation | `cgroup/`, user counts, task accounting, audit, capabilities, and seccomp: preserve hierarchical charges, migration rollback, authorization decisions, and audit ordering. |
++| Observability | Tracing, events, probes, relay, debugging, coverage, and sanitizers: keep independent diagnostics available while preserving event formats, visibility, and recursion protection. |
++| BPF | `bpf/` object lifetimes, maps, verification, and execution: use a versioned compatibility corpus. Unexplained changes in decisions, output, reference release, or charging block selection. |
++| Dynamic code | Modules, live patching and updates, symbols, jump labels, static calls, and CFI: preserve load failure cleanup, quiescence before unload, and synchronization during updates. |
++| Platform and power | DMA, I/O memory, power management, reboot, kexec, crash handling, and vmcore metadata: separate emulator evidence from claims requiring physical hardware. |
++| Build and tests | Generated inputs, embedded configurations and headers, KUnit, torture, and watchdog code: retain an independent oracle while replacing the implementation under test. |
++
++Use 0.2 through 0.5 as provisional review points for P2–P3, P4–P5, P6, and
++P7–P8 respectively. Select the next bounded unit based on the preceding review.
++Reserve 1.0 for P9 on a published target set, including all enabled parallel
++work. Directory completion is a separate claim. Estimate effort from contract,
++implementation, review, and blocker costs, not lines translated per day.
++
++## 5. Records, decisions, and recovery
++
++Maintain `Documentation/rlir/manifest.tsv` with one row per unit and target.
++Use stable IDs and keep parent-to-child mappings when units split. Store detailed
++contracts and evidence indexes alongside the manifest; keep large images and
++logs in retrievable artifact storage with digests.
++
++```text
++unit_id  parent_id  target_id  baseline_paths  symbols  config_guard
++owner  dependencies  state_owner  rust_paths  contract  unsafe_assumptions
++evidence  remaining_c  status  blocker  rollback_ref
++```
++
++The field list wraps here for readability. Use one tab-separated header in the
++actual file. Advance a row only when its evidence supports the new state:
++
++| State | Required record |
++| --- | --- |
++| Inventoried | Baseline paths, configuration guard, owner, and dependencies |
++| Specified | Reviewed behavior, state ownership, safety preconditions, and acceptance criteria |
++| Selectable | Mutually exclusive providers, build instructions, and a recovery point |
++| Accepted | Target-specific link, behavior, safety, and recovery evidence |
++| C retired | All dependent targets covered, last recoverable C revision archived, obsolete provider and selector removed |
++
++A blocker can apply at any state. Record the missing capability, responsible
++person, and condition for resuming. Report accepted and retired units separately,
++with the inventory denominator, unclassified files, remaining C algorithms,
++adapters, unresolved assumptions, and target gaps. Do not use Rust line counts
++or the number of `unsafe` blocks as completion metrics.
++
++The subsystem owner reviews behavior and downstream effects. A Rust reviewer
++checks FFI, initialization, aliasing, and destruction. A concurrency or
++architecture reviewer signs off on relevant ordering and generated-code
++constraints. The release owner records the decision, limitations, and recovery
++instructions. Follow the kernel's [contribution process](Documentation/process/),
++including licensing, generated-content disclosure, and human DCO certification.
++
++**Rollback:** Boot the saved image if the candidate cannot start. Otherwise
++rebuild with the smallest affected selector disabled and restore the recorded
++configuration. Never swap providers while they own live state. If a target still
++requires C, retain its fallback. Before retirement, verify that the archived
++revision and required Git objects are retrievable; a shallow checkout alone is
++not a recovery plan.
++
++**Baseline changes:** Keep 0.1 pinned. For a later rebase, separate upstream
++fixes, semantic changes, and refactoring. Assess fixes against both providers
++while they coexist. Update affected contracts and invalidate only evidence whose
++inputs or assumptions changed.
+diff --git a/init/Kconfig b/init/Kconfig
+index c8a7cfa60..e7a632ecd 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -2083,6 +2083,40 @@ config RUST
+ 
+ 	  If unsure, say N.
+ 
++config RLIR
++	bool "Experimental Rust replacements for kernel core code"
++	depends on RUST && X86_64 && SMP
++	help
++	  Allow individual built-in implementations to be selected at build
++	  time. Leave this disabled to retain the original C implementations.
++
++config RLIR_RANGE
++	bool "Use Rust for range operations"
++	depends on RLIR
++	help
++	  Replace kernel/range.c with the Rust implementation of the same
++	  five interfaces. Disable this option to restore the C provider.
++
++config RLIR_RANGE_KUNIT_TEST
++	bool "Test the selected range implementation with KUnit"
++	depends on KUNIT=y
++	help
++	  Exercise the public C interface with either provider. The test
++	  deliberately triggers the out-of-slots error diagnostic.
++
++config RLIR_RESOURCE_ALIGNMENT
++	bool "Use Rust for resource_alignment"
++	depends on RLIR
++	help
++	  Provide resource_alignment() from Rust. Disable this option to
++	  restore the C implementation in kernel/resource.c.
++
++config RLIR_RESOURCE_ALIGNMENT_KUNIT_TEST
++	bool "Test the selected resource_alignment implementation with KUnit"
++	depends on KUNIT=y
++	help
++	  Exercise the public C interface with either provider.
++
+ source "rust/kernel/Kconfig.test"
+ 
+ config RUSTC_VERSION_TEXT
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 4ff92e246..01d53171c 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -3,6 +3,8 @@
+ # Makefile for the linux kernel.
+ #
+ 
++range-provider := $(if $(CONFIG_RLIR_RANGE),range_rs.o,range.o)
++
+ obj-y     = fork.o exec_domain.o exec_state.o panic.o \
+ 	    cpu.o exit.o softirq.o resource.o \
+ 	    sysctl.o capability.o ptrace.o user.o \
+@@ -10,7 +12,11 @@ obj-y     = fork.o exec_domain.o exec_state.o panic.o \
+ 	    extable.o params.o \
+ 	    kthread.o sys_ni.o nsproxy.o nstree.o nscommon.o \
+ 	    notifier.o ksysfs.o cred.o reboot.o \
+-	    async.o range.o smpboot.o ucount.o regset.o ksyms_common.o
++	    async.o $(range-provider) smpboot.o ucount.o regset.o ksyms_common.o
++
++obj-$(CONFIG_RLIR_RANGE_KUNIT_TEST) += tests/range_kunit.o
++obj-$(CONFIG_RLIR_RESOURCE_ALIGNMENT) += resource_rs.o
++obj-$(CONFIG_RLIR_RESOURCE_ALIGNMENT_KUNIT_TEST) += tests/resource_alignment_kunit.o
+ 
+ obj-$(CONFIG_MULTIUSER) += groups.o
+ obj-$(CONFIG_VHOST_TASK) += vhost_task.o
+diff --git a/kernel/range_rs.rs b/kernel/range_rs.rs
+new file mode 100644
+index 000000000..eb29752e3
+--- /dev/null
++++ b/kernel/range_rs.rs
+@@ -0,0 +1,171 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++//! Built-in implementation of the five functions declared in linux/range.h.
++//!
++//! C callers provide exclusive access for each call. Counts are nonnegative,
++//! and the prefix fits in the allocation. Only append and merge may receive
++//! uninitialized spare capacity. No borrow survives a call.
++
++use core::ffi::{c_int, c_void};
++use core::slice;
++use kernel::bindings::{self, range as Range};
++
++// Match the C diagnostic's __func__ prefix.
++const __LOG_PREFIX: &[u8] = b"subtract_range\0";
++const EMPTY: Range = Range { start: 0, end: 0 };
++
++/// # Safety
++/// `base` must provide `capacity` writable slots when appending.
++#[no_mangle]
++unsafe extern "C" fn add_range(
++    base: *mut Range,
++    capacity: c_int,
++    count: c_int,
++    start: u64,
++    end: u64,
++) -> c_int {
++    if start >= end || count >= capacity {
++        return count;
++    }
++
++    // SAFETY: The nonnegative index is in bounds. Do not read the old slot.
++    unsafe { base.add(count as usize).write(Range { start, end }) };
++    count + 1
++}
++
++/// # Safety
++/// As for `add_range`, with the first `count` slots initialized and readable.
++#[no_mangle]
++unsafe extern "C" fn add_range_with_merge(
++    base: *mut Range,
++    capacity: c_int,
++    mut count: c_int,
++    mut start: u64,
++    mut end: u64,
++) -> c_int {
++    if start >= end {
++        return count;
++    }
++
++    if count > 0 {
++        // SAFETY: Only the initialized, exclusively held prefix is borrowed.
++        let slots = unsafe { slice::from_raw_parts_mut(base, count as usize) };
++        let mut i = 0;
++        while i < count as usize {
++            let old = slots[i];
++            if old.end == 0 || old.start.max(start) > old.end.min(end) {
++                i += 1;
++                continue;
++            }
++            start = start.min(old.start);
++            end = end.max(old.end);
++            // Recheck the shifted element, but never revisit earlier entries.
++            slots.copy_within(i + 1..count as usize, i);
++            count -= 1;
++            slots[count as usize] = EMPTY;
++        }
++    }
++
++    // SAFETY: Merging only shrinks the prefix. Its borrow has ended.
++    unsafe { add_range(base, capacity, count, start, end) }
++}
++
++/// # Safety
++/// `base` must provide `capacity` exclusively held, initialized slots.
++#[no_mangle]
++unsafe extern "C" fn subtract_range(base: *mut Range, capacity: c_int, start: u64, end: u64) {
++    if start >= end || capacity == 0 {
++        return;
++    }
++
++    // SAFETY: The caller initializes the entire array, including holes.
++    let slots = unsafe { slice::from_raw_parts_mut(base, capacity as usize) };
++    for i in 0..slots.len() {
++        let old = slots[i];
++        if old.end == 0 {
++            continue;
++        }
++        if start <= old.start {
++            if end >= old.end {
++                slots[i] = EMPTY;
++            } else if end > old.start {
++                slots[i].start = end;
++            }
++        } else if end >= old.end {
++            if start < old.end {
++                slots[i].end = start;
++            }
++        } else {
++            if let Some(spare) = slots.iter_mut().find(|slot| slot.end == 0) {
++                *spare = Range {
++                    start: end,
++                    end: old.end,
++                };
++            } else {
++                kernel::pr_err!("run out of slot in ranges\n");
++            }
++            // Even a failed split commits the left fragment.
++            slots[i].end = start;
++        }
++    }
++}
++
++/// # Safety
++/// `sort()` must supply two aligned, initialized elements of the prefix.
++unsafe extern "C" fn cmp_range(a: *const c_void, b: *const c_void) -> c_int {
++    // SAFETY: Both inputs are readable for the duration of the callback.
++    unsafe {
++        (*a.cast::<Range>())
++            .start
++            .cmp(&(*b.cast::<Range>()).start) as c_int
++    }
++}
++
++/// # Safety
++/// `base` must provide `count` exclusively held, initialized slots.
++#[no_mangle]
++unsafe extern "C" fn sort_range(base: *mut Range, count: c_int) {
++    if count < 2 {
++        return;
++    }
++    // SAFETY: sort() operates synchronously on exactly this prefix and calls
++    // cmp_range with pointers to its elements. No Rust borrow is live here.
++    unsafe {
++        bindings::sort(
++            base.cast(),
++            count as usize,
++            size_of::<Range>(),
++            Some(cmp_range),
++            None,
++        )
++    };
++}
++
++/// # Safety
++/// `base` must provide `capacity` exclusively held, initialized slots.
++#[no_mangle]
++unsafe extern "C" fn clean_sort_range(base: *mut Range, capacity: c_int) -> c_int {
++    if capacity == 0 {
++        return 0;
++    }
++    // SAFETY: The caller initializes the entire array, including holes.
++    let slots = unsafe { slice::from_raw_parts_mut(base, capacity as usize) };
++    let mut count = 0;
++    let mut tail = slots.len();
++    while count < tail {
++        if slots[count].end != 0 {
++            count += 1;
++            continue;
++        }
++        tail -= 1;
++        if slots[tail].end != 0 {
++            slots[count] = slots[tail];
++            slots[tail] = EMPTY;
++            count += 1;
++        }
++    }
++    // SAFETY: Compaction leaves exactly `count` initialized entries in the
++    // prefix, bounded by the original c_int capacity. The borrow has ended.
++    unsafe { sort_range(base, count as c_int) };
++    count as c_int
++}
+diff --git a/kernel/resource.c b/kernel/resource.c
+index 0c315c917..570ace973 100644
+--- a/kernel/resource.c
++++ b/kernel/resource.c
+@@ -1238,6 +1238,7 @@ reserve_region_with_split(struct resource *root, resource_size_t start,
+  *
+  * Returns alignment on success, 0 (invalid alignment) on failure.
+  */
++#ifndef CONFIG_RLIR_RESOURCE_ALIGNMENT
+ resource_size_t resource_alignment(const struct resource *res)
+ {
+ 	switch (res->flags & (IORESOURCE_SIZEALIGN | IORESOURCE_STARTALIGN)) {
+@@ -1249,6 +1250,7 @@ resource_size_t resource_alignment(const struct resource *res)
+ 		return 0;
+ 	}
+ }
++#endif
+ 
+ /*
+  * This is compatibility stuff for IO resources.
+diff --git a/kernel/resource_rs.rs b/kernel/resource_rs.rs
+new file mode 100644
+index 000000000..73ab88248
+--- /dev/null
++++ b/kernel/resource_rs.rs
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++//! Built-in replacements for pure address-space calculations in
++//! kernel/resource.c.
++//!
++//! These units only read caller-owned descriptors. They do not take locks,
++//! allocate, sleep, or retain any pointer after the call.
++
++use kernel::bindings::{resource, resource_size_t, IORESOURCE_SIZEALIGN, IORESOURCE_STARTALIGN};
++
++/// # Safety
++/// `res` must be non-null, aligned, initialized, and valid for reads for the
++/// duration of the call. Exclusive access is not required.
++#[no_mangle]
++unsafe extern "C" fn resource_alignment(res: *const resource) -> resource_size_t {
++    // SAFETY: The caller guarantees a readable descriptor; only shared reads
++    // occur and no reference is retained.
++    let desc = unsafe { &*res };
++    let mask = (IORESOURCE_SIZEALIGN | IORESOURCE_STARTALIGN) as usize;
++    let kind = desc.flags & mask;
++
++    // Keep the header's resource_size() arithmetic, including its wrap.
++    if kind == IORESOURCE_SIZEALIGN as usize {
++        desc.end.wrapping_sub(desc.start).wrapping_add(1)
++    } else if kind == IORESOURCE_STARTALIGN as usize {
++        desc.start
++    } else {
++        0
++    }
++}
+diff --git a/kernel/tests/range_kunit.c b/kernel/tests/range_kunit.c
+new file mode 100644
+index 000000000..c4251eed5
+--- /dev/null
++++ b/kernel/tests/range_kunit.c
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Exercise either provider through the public C declarations. */
++#include <kunit/test.h>
++#include <linux/range.h>
++
++static void expect_slot(struct kunit *test, struct range slot, u64 start, u64 end)
++{
++	KUNIT_EXPECT_EQ(test, slot.start, start);
++	KUNIT_EXPECT_EQ(test, slot.end, end);
++}
++
++static void range_contract(struct kunit *test)
++{
++	struct range slots[3];
++	int nr;
++
++	/* Append into uninitialized storage, then bridge a full prefix. */
++	nr = add_range(slots, 2, 0, 1, 3);
++	KUNIT_ASSERT_EQ(test, nr, 1);
++	nr = add_range(slots, 2, nr, 5, 7);
++	KUNIT_ASSERT_EQ(test, nr, 2);
++	KUNIT_EXPECT_EQ(test, add_range(slots, 2, nr, 8, 9), 2);
++	expect_slot(test, slots[0], 1, 3);
++	expect_slot(test, slots[1], 5, 7);
++	nr = add_range_with_merge(slots, 2, nr, 3, 5);
++	KUNIT_ASSERT_EQ(test, nr, 1);
++	expect_slot(test, slots[0], 1, 7);
++	expect_slot(test, slots[1], 0, 0);
++
++	/* Splitting fills the first hole, even when it precedes the input. */
++	slots[0] = DEFINE_RANGE(0, 0);
++	slots[1] = DEFINE_RANGE(10, 30);
++	slots[2] = DEFINE_RANGE(0, 0);
++	subtract_range(slots, 3, 15, 20);
++	expect_slot(test, slots[0], 20, 30);
++	expect_slot(test, slots[1], 10, 15);
++	expect_slot(test, slots[2], 0, 0);
++
++	/* No spare: expect the diagnostic and a committed left fragment. */
++	slots[0] = DEFINE_RANGE(10, 30);
++	subtract_range(slots, 1, 15, 20);
++	expect_slot(test, slots[0], 10, 15);
++
++	slots[0] = DEFINE_RANGE(8, 9);
++	slots[1] = DEFINE_RANGE(2, 4);
++	slots[2] = DEFINE_RANGE(1, 2);
++	sort_range(slots, 2);
++	expect_slot(test, slots[0], 2, 4);
++	expect_slot(test, slots[1], 8, 9);
++	expect_slot(test, slots[2], 1, 2);
++
++	/* Moving the last entry into the hole leaves an unsorted prefix. */
++	slots[0] = DEFINE_RANGE(0, 0);
++	slots[1] = DEFINE_RANGE(2, 4);
++	slots[2] = DEFINE_RANGE(8, 9);
++	KUNIT_EXPECT_EQ(test, clean_sort_range(slots, 3), 2);
++	expect_slot(test, slots[0], 2, 4);
++	expect_slot(test, slots[1], 8, 9);
++	expect_slot(test, slots[2], 0, 0);
++}
++
++static struct kunit_case range_cases[] = {
++	KUNIT_CASE(range_contract),
++	{}
++};
++
++static struct kunit_suite range_suite = {
++	.name = "rlir-range",
++	.test_cases = range_cases,
++};
++
++kunit_test_suite(range_suite);
+diff --git a/kernel/tests/resource_alignment_kunit.c b/kernel/tests/resource_alignment_kunit.c
+new file mode 100644
+index 000000000..429ef57fc
+--- /dev/null
++++ b/kernel/tests/resource_alignment_kunit.c
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Exercise either provider through the public C declaration. */
++#include <kunit/test.h>
++#include <linux/ioport.h>
++
++static void expect_alignment(struct kunit *test, struct resource *res,
++			     unsigned long flags, resource_size_t expected)
++{
++	res->start = 0x1000;
++	res->end = 0x1fff;
++	res->flags = flags;
++	KUNIT_EXPECT_EQ(test, resource_alignment(res), expected);
++}
++
++static void resource_alignment_contract(struct kunit *test)
++{
++	struct resource res = {};
++
++	expect_alignment(test, &res, 0, 0);
++	expect_alignment(test, &res, IORESOURCE_SIZEALIGN, 0x1000);
++	expect_alignment(test, &res, IORESOURCE_STARTALIGN, 0x1000);
++	expect_alignment(test, &res, IORESOURCE_MEM, 0);
++	expect_alignment(test, &res,
++			 IORESOURCE_SIZEALIGN | IORESOURCE_STARTALIGN, 0);
++	expect_alignment(test, &res, IORESOURCE_SIZEALIGN | IORESOURCE_MEM,
++			 0x1000);
++
++	/* Unaligned start, and the inclusive size that follows from it. */
++	res.start = 0x1003;
++	res.end = 0x1fff;
++	res.flags = IORESOURCE_STARTALIGN;
++	KUNIT_EXPECT_EQ(test, resource_alignment(&res), 0x1003);
++	res.flags = IORESOURCE_SIZEALIGN;
++	KUNIT_EXPECT_EQ(test, resource_alignment(&res), 0xffd);
++
++	/* The header computes size without checking for wrap. */
++	res.start = 0;
++	res.end = ~0ULL;
++	KUNIT_EXPECT_EQ(test, resource_alignment(&res), 0);
++
++	res.start = 8;
++	res.end = 7;
++	KUNIT_EXPECT_EQ(test, resource_alignment(&res), 0);
++}
++
++static struct kunit_case resource_alignment_cases[] = {
++	KUNIT_CASE(resource_alignment_contract),
++	{}
++};
++
++static struct kunit_suite resource_alignment_suite = {
++	.name = "rlir-resource-alignment",
++	.test_cases = resource_alignment_cases,
++};
++
++kunit_test_suite(resource_alignment_suite);
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 3791af0aa..2d2663a04 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -83,6 +83,10 @@
+ #include <linux/property.h>
+ #include <linux/pwm.h>
+ #include <linux/random.h>
++#ifdef CONFIG_RLIR_RANGE
++#include <linux/range.h>
++#include <linux/sort.h>
++#endif
+ #include <linux/refcount.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/sched.h>
+diff --git a/tools/testing/rlir/boot.sh b/tools/testing/rlir/boot.sh
+new file mode 100755
+index 000000000..546277510
+--- /dev/null
++++ b/tools/testing/rlir/boot.sh
+@@ -0,0 +1,45 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# Run one already-built x86_64 pilot image, never an implicit build matrix.
++set -eu
++out=$(realpath "${1:?usage: boot.sh BUILD_DIR [QEMU options...]}")
++shift
++here=$(dirname "$(realpath "$0")")
++work=$out/rlir
++mkdir -p "$work"
++cd "$work"
++cp "${BUSYBOX:-/usr/bin/busybox}" busybox
++cp "$here/init" init
++touch -d @0 busybox init
++"$out/scripts/gen_init_cpio" -t 0 -o initramfs.cpio - <<'EOF'
++dir /bin 0755 0 0
++dir /dev 0755 0 0
++dir /sys 0755 0 0
++nod /dev/console 0600 0 0 c 5 1
++file /bin/busybox busybox 0755 0 0
++file /init init 0755 0 0
++EOF
++image=$out/arch/x86/boot/bzImage
++sha256sum "$image" "$out/.config" initramfs.cpio > SHA256SUMS
++qemu-system-x86_64 --version > qemu.version
++if ! timeout 90 qemu-system-x86_64 -machine pc-i440fx-8.2,accel=tcg \
++	-cpu qemu64 -smp 2 -m 512M -display none -serial stdio -monitor none \
++	-no-reboot -nic none -kernel "$image" -initrd initramfs.cpio \
++	-append 'console=ttyS0,115200 rdinit=/init panic=-1 kunit.filter_glob=rlir-*' "$@" >serial.log 2>&1; then
++	tail -n 20 serial.log >&2
++	exit 1
++fi
++if grep -Eq 'Kernel panic|BUG:|WARNING:|not ok ' serial.log; then
++	echo "Unexpected kernel or test failure in $work/serial.log" >&2
++	exit 1
++fi
++grep -E '^RLIR_BOOT_OK[[:space:]]*$' serial.log
++if grep -q '^CONFIG_RLIR_RANGE_KUNIT_TEST=y$' "$out/.config"; then
++	grep -F 'subtract_range: run out of slot in ranges' serial.log
++	grep -E 'ok [0-9]+ range_contract[[:space:]]*$' serial.log
++	grep -E 'ok [0-9]+ rlir-range[[:space:]]*$' serial.log
++fi
++if grep -q '^CONFIG_RLIR_RESOURCE_ALIGNMENT_KUNIT_TEST=y$' "$out/.config"; then
++	grep -E 'ok [0-9]+ resource_alignment_contract[[:space:]]*$' serial.log
++	grep -E 'ok [0-9]+ rlir-resource-alignment[[:space:]]*$' serial.log
++fi
+diff --git a/tools/testing/rlir/init b/tools/testing/rlir/init
+new file mode 100644
+index 000000000..07f6f0528
+--- /dev/null
++++ b/tools/testing/rlir/init
+@@ -0,0 +1,12 @@
++#!/bin/busybox sh
++# SPDX-License-Identifier: GPL-2.0-only
++set -eu
++/bin/busybox mount -t sysfs sysfs /sys
++read -r cpus < /sys/devices/system/cpu/online
++if [ "$cpus" = 0-1 ]; then
++	echo RLIR_BOOT_OK
++else
++	echo "Unexpected online CPUs $cpus"
++fi
++# QEMU exits on reset with -no-reboot, even without guest ACPI poweroff.
++/bin/busybox reboot -f

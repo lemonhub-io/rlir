@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+/bin/busybox mount -t sysfs sysfs /sys
+read -r cpus < /sys/devices/system/cpu/online
+if [ "$cpus" = 0-1 ]; then
+	echo RLIR_BOOT_OK
+else
+	echo "Unexpected online CPUs $cpus"
+fi
+# QEMU exits on reset with -no-reboot, even without guest ACPI poweroff.
+/bin/busybox reboot -f

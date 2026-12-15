@@ -21,6 +21,10 @@ files appear only in `patches/`.
 | `range` | `kernel/range_rs.rs` | `CONFIG_RLIR_RANGE` | Builds and boots; both providers pass the same KUnit case |
 | `resource_alignment()` | `kernel/resource_rs.rs` | `CONFIG_RLIR_RESOURCE_ALIGNMENT` | Builds and boots; both providers pass the same KUnit case |
 
+Maintainer review of `RLIR.md` and `Documentation/rlir/` completed on
+2026-12-15 with no blocking findings; the annotation style it rejected is now a
+fixed column and role vocabulary in the records.
+
 Every selector is default-off and selects exactly one provider at build time.
 With `CONFIG_RUST` or `CONFIG_RLIR` disabled, the C implementations are used
 unchanged. Per-unit contracts live in `Documentation/rlir/`; open gates are

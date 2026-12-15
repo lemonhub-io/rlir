@@ -63,29 +63,15 @@ The shared test is `kernel/tests/range_kunit.c`. Its explicit expected fields
 are independent of either provider. It does not establish absence of invalid
 reads, exercise every boot caller, or cover all endpoint and aliasing cases.
 
-## Implementation review
+## Review record
 
-Performed by the implementing assistant against `kernel/range_rs.rs`; a
-maintainer still has to confirm it.
+Self-review by the implementing assistant against `kernel/range_rs.rs`; the
+project's maintainer review is recorded in the manifest.
 
-- **Bounds.** Every index is inside the slice created for the operation, and
-  merging only shortens a prefix whose slice keeps its original length, so the
-  slot cleared after each merge is the same stale slot the C loop clears.
-  `copy_within(i + 1..count, i)` requires `i < count`, which the loop condition
-  provides.
-- **Panics.** Compaction and merge use checked indexing and slicing. Those
-  checks compile to `panic_bounds_check` and `slice_index_fail` calls that are
-  unreachable while the caller contract holds. A caller that violates the
-  contract panics rather than corrupting memory; that choice is deliberate and
-  should be revisited if an unvalidated caller appears.
-- **Order.** Subtraction keeps the C evaluation order, including the failure
-  path that logs, discards the right fragment, and still truncates the left
-  fragment. Merge rechecks the shifted entry without revisiting earlier ones.
-- **Arithmetic.** Counts are bounded by the `c_int` capacity and never
-  subtracted below zero; endpoint values are only compared and stored, so no
-  wrapping semantics are needed. `sort()` receives a prefix length of at least
-  two, and `size_of::<Range>()` is the C element size by layout.
-- **Comparison builds.** The two selected configurations differ only in
-  `CONFIG_RLIR_RANGE`, confirmed with `diff -u` of the resolved `.config`
-  files. Both providers booted and passed the same case, including the
-  capacity diagnostic.
+| Area | Finding |
+| --- | --- |
+| Bounds | Every index lies inside the slice for the operation; merging shortens the prefix but not the slice, so the slot cleared after a merge is the same stale slot the C loop clears, and `copy_within(i + 1..count, i)` requires only `i < count`. |
+| Panics | Checked indexing compiles to `panic_bounds_check` and `slice_index_fail`, which are unreachable while the caller contract holds; violating the contract panics instead of corrupting memory, and that trade-off is revisited if an unvalidated caller appears. |
+| Order | Subtraction keeps the C evaluation order, including the failure path that logs, discards the right fragment, and still truncates the left fragment; merging rechecks the shifted entry without revisiting earlier ones. |
+| Arithmetic | Counts stay within the `c_int` capacity and never go negative; endpoints are only compared and stored, so no wrapping is needed; `sort()` gets at least two elements of the C layout. |
+| Comparison | The two configurations differ only in `CONFIG_RLIR_RANGE`, confirmed with `diff -u`; both booted and passed the same case, including the capacity diagnostic. |

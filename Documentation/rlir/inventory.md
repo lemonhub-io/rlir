@@ -8,9 +8,9 @@ Baseline `0c2bc7e77f8a46125d6da37a048612fe7dd4be24`. Every path under
 from `git ls-tree`. The generator fails if any path has no rule, so a new or
 missed file cannot disappear from the count.
 
-This closes only the classification part of P0. It does not yet split files
-into switchable units, record per-file configuration guards, or prove that an
-object is linked; those happen when a unit is taken up.
+This closes the classification part of P0. It does not split files into
+switchable units, record per-file configuration guards, or prove which object
+is linked; those are recorded when a unit is taken up.
 
 ## Total
 
@@ -21,9 +21,9 @@ object is linked; those happen when a unit is taken up.
 | Build, config, and data | 84 | 6,538 |
 | **Total** | **754** | **598,682** |
 
-Line counts are raw `git show` line counts, so they include blank lines and
-comments. The earlier `tokei` figure of 384,196 code lines counted differently
-and remains the size reference, not a translation quota.
+Line counts are raw `git show` line counts and include blank lines and comments.
+The earlier `tokei` figure of 384,196 code lines counted differently and remains
+the size reference, not a translation quota.
 
 ## Packages
 
@@ -47,50 +47,44 @@ ordered phases, `A`-`F` the work that can proceed independently.
 | E | 50 | 28,819 | `power/` (21), `dma/` (15), plus 14 root files |
 | F | 33 | 6,725 | `configs/` (9), `tests/` (2), build glue, torture, watchdog, and scattered test-only files |
 
-## Shared state owners
+## Columns
 
-One file owns each mutable object. Other packages may only change it through a
-documented interface, which is what keeps independently scheduled work package
-boundaries honest.
-
-| Object or state | Owner |
+| Column | Values |
 | --- | --- |
-| `task_struct` runnable state and run queues | `sched/core.c` (P6) |
-| Task publication, teardown, final free | `fork.c`, `exit.c` (P4) |
-| Pending signal state | `signal.c` (P4) |
-| Credentials and user accounting | `cred.c`, `ucount.c` (P4, A) |
-| Namespace objects and tree | `nsproxy.c`, `nstree.c` (P4) |
-| Deferred task work list | `task_work.c` (P3) |
-| Resource tree | `resource.c` (P2) |
-| Timer wheel | `time/timer.c` (P5) |
-| IRQ descriptors | `irq/irqdesc.c` (P5) |
-| Workqueue pools | `workqueue.c` (P3) |
-| Printk ring buffer | `printk/printk_ringbuffer.c` (P8) |
-| Trace ring buffers | `trace/ring_buffer.c` (B) |
-| Perf event contexts | `events/core.c` (B) |
-| BPF program and map objects | `bpf/syscall.c` (C) |
-| Loaded module descriptors | `module/main.c` (D) |
+| `kind` | `code`, `header`, `aux` |
+| `work_package` | `P1`-`P8`, `A`-`F` |
+| `role` | `code`, `shared`, `owner`, `test`, `glue` |
+| `object` | Mutable state named only when `role` is `owner`, otherwise empty |
+
+`role` is derived, not chosen per file: `glue` for build and configuration
+files, `test` for paths matching the test, KUnit, self-test, torture, or
+benchmark patterns, `owner` for the files in the `OWNERS` table of the
+generator, `shared` for the remaining headers, and `code` for everything else.
+Exactly one file owns each mutable object; other packages change that state
+through a documented interface.
+
+List the owners with:
+
+```sh
+awk -F'\t' 'NR > 1 && $5 == "owner" { print $6 ": " $1 }' inventory.tsv
+```
 
 ## Judgment calls
 
-These assignments are recorded so they can be revisited deliberately rather
-than drifting. Each file still belongs to exactly one package.
+Recorded so that a later review can change them deliberately instead of
+rediscovering them.
 
-- `watch_queue.c` sits in P2 as pipe-backed notification infrastructure. It is
-  not part of the sysctl or resource path.
-- `hung_task.c`, `profile.c`, `latencytop.c`, and `fail_function.c` are in B
-  because they observe or inject through the tracing infrastructure.
-- `watchdog*.c` are in F with the rest of the lockup and torture code, matching
-  the existing work package definition.
-- `stacktrace.c` is in P8 with unwinding, even though B consumes it.
-- `ucount.c` is in A because it owns per-user and per-namespace counters, while
-  `user.c` stays in P4 with credentials and task accounting.
+| Paths | Package | Reason |
+| --- | --- | --- |
+| `watch_queue.c` | P2 | Pipe-backed notification buffer, not a sysctl or resource path |
+| `hung_task.c`, `profile.c`, `latencytop.c`, `fail_function.c` | B | Observe or inject through tracing |
+| `watchdog*.c` | F | Lockup and torture tooling |
+| `stacktrace.c` | P8 | Belongs with unwinding, though B consumes it |
+| `ucount.c` | A | Owns counters; `user.c` stays in P4 |
 
 ## What P0 still lacks
 
-- Per-file configuration guards and link provenance. These are recorded per
-  unit once a file is split, as already done for `range` and
-  `resource_alignment`.
-- Unit splits for every file outside those two units. Until a file is split,
-  its row names a package, not a switchable unit.
-- Confirmation that the package boundaries match maintainer expectations.
+- Per-file configuration guards and link provenance, recorded per unit when a
+  file is split, as already done for `range` and `resource_alignment`.
+- Unit splits outside those two units; rows name packages, not switchable units.
+- Maintainer agreement on the package boundaries above.

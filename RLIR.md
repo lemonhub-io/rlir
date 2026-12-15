@@ -14,8 +14,12 @@ Both providers pass the same KUnit contracts, and the C selections boot.
 | Item | State | Open gate |
 | --- | --- | --- |
 | P0 inventory | Complete: 754 files, 598,682 lines, one package each | Maintainer agreement on package boundaries |
-| `range` | Accepted on target | Maintainer review |
-| `resource_alignment` | Accepted on target | Maintainer review |
+| `range` | Accepted on target | Subdirectory audit |
+| `resource_alignment` | Accepted on target | None |
+
+Maintainer review of `Documentation/rlir/` and `RLIR.md` completed on
+2026-12-15 with no blocking findings. It flagged inconsistent annotation style,
+which is now a fixed column and role vocabulary rather than free text.
 
 Unmodified-kernel comparison and 0.1 publication remain open. The inventory is
 in [Documentation/rlir/inventory.md](Documentation/rlir/inventory.md), with one
@@ -328,7 +332,7 @@ logs in retrievable artifact storage with digests.
 ```text
 unit_id  parent_id  target_id  baseline_paths  symbols  config_guard
 owner  dependencies  state_owner  rust_paths  contract  unsafe_assumptions
-evidence  remaining_c  status  blocker  rollback_ref
+evidence  remaining_c  status  blocker  review  rollback_ref
 ```
 
 The field list wraps here for readability. Use one tab-separated header in the
